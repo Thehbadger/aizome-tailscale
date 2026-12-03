@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Tailscale
+GenericName=VPN
+Comment=Connect to your tailnet, pick an exit node, and see your devices
+Keywords=tailscale;vpn;tailnet;wireguard;exit node;network;
+Categories=Network;
+Icon=network-vpn
+Exec=sukumo-tailscale
+Terminal=false
+StartupNotify=true
+StartupWMClass=dev.hbadger.SukumoTailscale

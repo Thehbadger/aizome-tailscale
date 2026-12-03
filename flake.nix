@@ -4,16 +4,20 @@
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs }:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      package = pkgs.callPackage ./nix/package.nix { };
     in
     {
+      packages.${system}.default = package;
+
+      nixosModules.default = import ./nix/module.nix self;
+
       devShells.${system}.default = pkgs.mkShell {
+        inputsFrom = [ package ];
         packages = with pkgs; [
-          cargo
-          rustc
           clippy
           rustfmt
           rust-analyzer
@@ -22,8 +26,7 @@
           sway
           grim
         ];
-        # Sukumo dlopens fontconfig.
-        LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.fontconfig ];
+        env = package.passthru.env;
       };
     };
 }
