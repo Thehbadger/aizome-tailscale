@@ -1136,6 +1136,8 @@ name = "sukumo-tailscale"
 version = "0.1.0"
 dependencies = [
  "aizome-kit",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
