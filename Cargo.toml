@@ -2,5 +2,14 @@
 name = "sukumo-tailscale"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 
 [dependencies]
+# Aizome's widget kit, on Sukumo (sidestep-ui). Not on crates.io: pinned
+# to a commit of bitemyapp/sekka.
+aizome-kit = { git = "https://github.com/bitemyapp/sekka", rev = "b3ecb9ce34f1a3df0c484f2cc7614b2875e83968" }
+
+# tiny-skia's portable SIMD wraps 16-bit lanes on purpose; overflow checks
+# in debug builds turn some blend modes into panics (see Sukumo's manifest).
+[profile.dev.package.tiny-skia]
+overflow-checks = false
