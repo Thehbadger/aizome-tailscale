@@ -9,7 +9,7 @@ use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout;
 use aizome_kit::{column, row};
 
-use crate::tailscale::{BackendState, Client, Error, Peer, Prefs, Setting, Status};
+use crate::tailscale::{BackendState, Client, Error, Peer, Prefs, Profile, Setting, Status};
 
 /// How often the status is asked for.
 const POLL: Duration = Duration::from_millis(2500);
@@ -17,8 +17,19 @@ const PEER_ROW: f64 = 30.0;
 /// What makes the user tailscaled's operator, so they can change things.
 const OPERATOR_COMMAND: &str = "sudo tailscale set --operator=$USER";
 
-/// The status and settings together, or why they couldn't be had.
-type Polled = Result<(Arc<Status>, Prefs), Arc<Error>>;
+/// What a poll gets from tailscaled.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    status: Status,
+    prefs: Prefs,
+    /// The accounts this device can switch between.
+    profiles: Vec<Profile>,
+    /// The account in use, by [`Profile::id`].
+    current: String,
+}
+
+/// A snapshot, or why there isn't one.
+type Polled = Result<Arc<Snapshot>, Arc<Error>>;
 
 pub struct App {
     client: Client,
@@ -46,6 +57,8 @@ pub enum Msg {
     Polled(u64, Polled),
     Connect(bool),
     Set(Setting),
+    /// Switch to the account with this [`Profile::id`].
+    Switch(String),
     Login,
     Done(Result<Option<Prefs>, Arc<Error>>),
     OpenUrl(String),
@@ -78,10 +91,15 @@ impl App {
         self.asking = true;
         let (client, actions) = (self.client.clone(), self.actions);
         cx.spawn(move || {
-            let polled = client
-                .status()
-                .and_then(|s| Ok((Arc::new(s), client.prefs()?)));
-            Msg::Polled(actions, polled.map_err(Arc::new))
+            let polled = (|| {
+                Ok(Snapshot {
+                    status: client.status()?,
+                    prefs: client.prefs()?,
+                    profiles: client.profiles()?,
+                    current: client.current_profile()?.id,
+                })
+            })();
+            Msg::Polled(actions, polled.map(Arc::new).map_err(Arc::new))
         });
     }
 
@@ -131,7 +149,8 @@ impl Program for App {
                     cx.skip_view_refresh();
                     return;
                 }
-                if let Ok((s, _)) = &polled {
+                if let Ok(snapshot) = &polled {
+                    let s = &snapshot.status;
                     if s.backend_state == BackendState::Running {
                         self.open_login = false;
                     } else if self.open_login && !s.auth_url.is_empty() {
@@ -141,7 +160,7 @@ impl Program for App {
                 }
                 let mut peers: Vec<Peer> = polled
                     .as_ref()
-                    .map(|(s, _)| s.peers.values().cloned().collect())
+                    .map(|snapshot| snapshot.status.peers.values().cloned().collect())
                     .unwrap_or_default();
                 peers.sort_by_cached_key(|p| (!p.online, name(p).to_lowercase()));
                 self.peers = Arc::new(peers);
@@ -151,6 +170,12 @@ impl Program for App {
                 if on { c.connect() } else { c.disconnect() }.map(Some)
             }),
             Msg::Set(setting) => self.act(cx, move |c| c.set(&setting).map(Some)),
+            Msg::Switch(id) => {
+                let current = matches!(&self.state, Some(Ok(snapshot)) if snapshot.current == id);
+                if !current {
+                    self.act(cx, move |c| c.switch_profile(&id).map(|()| None));
+                }
+            }
             Msg::Login => {
                 self.open_login = true;
                 self.act(cx, |c| c.login().map(|()| None));
@@ -160,8 +185,8 @@ impl Program for App {
                 self.actions += 1;
                 match done {
                     Ok(prefs) => {
-                        if let (Some(new), Some(Ok((_, prefs)))) = (prefs, &mut self.state) {
-                            *prefs = new;
+                        if let (Some(new), Some(Ok(snapshot))) = (prefs, &mut self.state) {
+                            Arc::make_mut(snapshot).prefs = new;
                         }
                     }
                     Err(e) => {
@@ -189,7 +214,7 @@ impl Program for App {
                 None,
                 None,
             ),
-            Some(Ok((s, prefs))) => self.connected(s, prefs),
+            Some(Ok(snapshot)) => self.connected(snapshot),
         };
         container(body)
             .padding(16.0)
@@ -200,7 +225,8 @@ impl Program for App {
 }
 
 impl App {
-    fn connected(&self, s: &Status, prefs: &Prefs) -> Element<Msg> {
+    fn connected(&self, snapshot: &Snapshot) -> Element<Msg> {
+        let (s, prefs) = (&snapshot.status, &snapshot.prefs);
         let (state_icon, role, state) = match s.backend_state {
             BackendState::Running => (Icon::CircleCheck, Role::Success, "Connected"),
             BackendState::Starting => (Icon::CircleDot, Role::Warning, "Connecting…"),
@@ -297,6 +323,20 @@ impl App {
             _ => {}
         }
 
+        // Logged out, other accounts are a switch away.
+        if s.backend_state == BackendState::NeedsLogin
+            && snapshot.profiles.iter().any(|p| p.id != snapshot.current)
+        {
+            parts.push(
+                row![
+                    text("Or switch to").role(Role::Text2),
+                    self.accounts(snapshot)
+                ]
+                .spacing(8.0)
+                .into(),
+            );
+        }
+
         if logged_in {
             parts.push(
                 segmented(["Devices", "Settings"], self.tab)
@@ -307,7 +347,7 @@ impl App {
             parts.push(if self.tab == 0 {
                 self.devices()
             } else {
-                self.settings(prefs)
+                self.settings(snapshot)
             });
         }
         layout::column(parts).spacing(12.0).into()
@@ -331,7 +371,24 @@ impl App {
         .into()
     }
 
-    fn settings(&self, prefs: &Prefs) -> Element<Msg> {
+    /// The accounts, the one in use chosen.
+    fn accounts(&self, snapshot: &Snapshot) -> Element<Msg> {
+        let labels: Vec<String> = snapshot.profiles.iter().map(account).collect();
+        let selected = snapshot
+            .profiles
+            .iter()
+            .position(|p| p.id == snapshot.current);
+        let ids: Vec<String> = snapshot.profiles.iter().map(|p| p.id.clone()).collect();
+        dropdown(labels, selected)
+            .placeholder("Choose an account")
+            .on_select(move |i| Msg::Switch(ids[i].clone()))
+            .enabled(!self.acting)
+            .id("accounts")
+            .into()
+    }
+
+    fn settings(&self, snapshot: &Snapshot) -> Element<Msg> {
+        let prefs = &snapshot.prefs;
         // "None", then the devices that may be exit nodes.
         let options: Vec<&Peer> = self.peers.iter().filter(|p| p.exit_node_option).collect();
         let mut labels = vec!["None".to_owned()];
@@ -362,6 +419,7 @@ impl App {
         let exit_node = dropdown(labels, selected)
             .placeholder("Unavailable")
             .on_select(move |i| Msg::Set(Setting::ExitNode(ids[i].clone())))
+            .id("exit-node")
             .enabled(!self.acting);
 
         let enabled = !self.acting;
@@ -372,6 +430,16 @@ impl App {
         };
         scroll(
             column![
+                form_section(
+                    "Account",
+                    vec![
+                        form_row("Account", self.accounts(snapshot))
+                            .description(
+                                "Switch between the accounts this device has logged in to."
+                            )
+                            .into(),
+                    ],
+                ),
                 form_section(
                     "Exit node",
                     vec![
@@ -544,4 +612,19 @@ fn name(p: &Peer) -> &str {
         .next()
         .filter(|n| !n.is_empty())
         .unwrap_or(&p.host_name)
+}
+
+/// An account by its login and tailnet.
+fn account(p: &Profile) -> String {
+    let user = if p.user.login_name.is_empty() {
+        &p.name
+    } else {
+        &p.user.login_name
+    };
+    let tailnet = &p.network.display_name;
+    if tailnet.is_empty() || tailnet == user {
+        user.clone()
+    } else {
+        format!("{user} · {tailnet}")
+    }
 }

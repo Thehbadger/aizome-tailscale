@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
 use aizome_kit::testing::Harness;
 use serde_json::json;
 use sukumo_tailscale::app::App;
 use sukumo_tailscale::tailscale::Client;
-use support::{FakeDaemon, NEEDS_LOGIN, RUNNING, body, prefs_with, reply};
+use support::{FakeDaemon, NEEDS_LOGIN, RUNNING, body, prefs_with, profiles, reply};
 
 /// A connected daemon whose prefs are `prefs`, answering changes with
 /// `change`.
@@ -19,6 +20,7 @@ fn connected(prefs: String, change: fn() -> String) -> FakeDaemon {
     FakeDaemon::start(move |method, path| match (method, path) {
         ("GET", "status") => reply(200, RUNNING),
         ("GET", "prefs") => reply(200, &prefs),
+        ("GET", accounts) if accounts.starts_with("profiles/") => profiles(accounts).unwrap(),
         _ => change(),
     })
 }
@@ -42,6 +44,25 @@ fn wait_for(h: &mut Harness<App>, ready: impl Fn(&[String]) -> bool) -> Vec<Stri
 
 fn shows(wanted: &'static str) -> impl Fn(&[String]) -> bool {
     move |texts| texts.iter().any(|t| t == wanted)
+}
+
+/// Show the settings, the right half of the tabs.
+fn open_settings(h: &mut Harness<App>) {
+    let w = h.window();
+    let tabs = h.find_id(w, "tabs").unwrap();
+    h.click(w, (tabs.x0 + tabs.width() * 0.75, tabs.center().y).into());
+}
+
+/// Choose the item `down` places below the chosen one in dropdown `id`.
+fn choose(h: &mut Harness<App>, id: &str, down: usize) {
+    let w = h.window();
+    let dropdown = h.find_id(w, id).unwrap_or_else(|| panic!("no {id}"));
+    h.click(w, dropdown.center());
+    // The first arrow lands on the chosen item.
+    for _ in 0..=down {
+        h.named(w, NamedKey::ArrowDown, Modifiers::NONE);
+    }
+    h.named(w, NamedKey::Enter, Modifiers::NONE);
 }
 
 fn position(texts: &[String], wanted: &str) -> usize {
@@ -97,10 +118,7 @@ fn settings_show_the_exit_node_in_use() {
     let daemon = connected(prefs, || reply(500, ""));
     let mut h = open(daemon.client.clone());
     wait_for(&mut h, shows("Connected"));
-    let w = h.window();
-    // Settings is the right half of the tabs.
-    let tabs = h.find_id(w, "tabs").unwrap();
-    h.click(w, (tabs.x0 + tabs.width() * 0.75, tabs.center().y).into());
+    open_settings(&mut h);
     let texts = wait_for(&mut h, shows("Use exit node"));
     // The dropdown shows the device in use, and the peer list is gone.
     position(&texts, "router");
@@ -137,6 +155,7 @@ fn logging_in_opens_the_login_page() {
             reply(200, &status.to_string())
         }
         ("GET", "prefs") => reply(200, &prefs_with(json!({}))),
+        ("GET", accounts) if accounts.starts_with("profiles/") => profiles(accounts).unwrap(),
         ("POST", "login-interactive") => {
             seen.store(true, Ordering::SeqCst);
             reply(204, "")
@@ -151,4 +170,54 @@ fn logging_in_opens_the_login_page() {
     wait_for(&mut h, shows(url));
     assert!(started.load(Ordering::SeqCst));
     assert_eq!(h.platform.opened_urls, [url]);
+}
+
+#[test]
+fn choosing_an_exit_node_asks_for_that_device() {
+    let daemon = connected(prefs_with(json!({ "AdvertiseRoutes": null })), || {
+        reply(200, &prefs_with(json!({})))
+    });
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("Connected"));
+    open_settings(&mut h);
+    wait_for(&mut h, shows("None"));
+    // None, then router: the only device that may be an exit node.
+    choose(&mut h, "exit-node", 1);
+    h.settle(Duration::from_secs(5), |_| !daemon.changes().is_empty());
+    let changes = daemon.changes();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(body(&changes[0])["ExitNodeID"], "nExit2CNTRL");
+}
+
+#[test]
+fn switches_accounts() {
+    let daemon = connected(prefs_with(json!({})), || reply(204, ""));
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("Connected"));
+    open_settings(&mut h);
+    wait_for(&mut h, shows("alice@example.com"));
+    choose(&mut h, "accounts", 1);
+    h.settle(Duration::from_secs(5), |_| !daemon.changes().is_empty());
+    let changes = daemon.changes();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert!(
+        changes[0].starts_with("POST /localapi/v0/profiles/c3d4 "),
+        "{}",
+        changes[0]
+    );
+}
+
+#[test]
+fn offers_other_accounts_when_logged_out() {
+    let daemon = FakeDaemon::start(|method, path| match (method, path) {
+        ("GET", "status") => reply(200, NEEDS_LOGIN),
+        ("GET", "prefs") => reply(200, &prefs_with(json!({}))),
+        // Logged out, the account in use is a new, empty one.
+        ("GET", "profiles/current") => reply(200, r#"{"ID": ""}"#),
+        ("GET", "profiles/") => profiles("profiles/").unwrap(),
+        _ => reply(500, ""),
+    });
+    let mut h = open(daemon.client.clone());
+    let texts = wait_for(&mut h, shows("Or switch to"));
+    position(&texts, "Choose an account");
 }

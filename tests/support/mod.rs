@@ -14,6 +14,17 @@ use sukumo_tailscale::tailscale::Client;
 pub const RUNNING: &str = include_str!("../fixtures/status-running.json");
 pub const NEEDS_LOGIN: &str = include_str!("../fixtures/status-needs-login.json");
 pub const PREFS: &str = include_str!("../fixtures/prefs.json");
+pub const PROFILES: &str = include_str!("../fixtures/profiles.json");
+
+/// The answer to a poll of the accounts: [`PROFILES`], the first in use.
+pub fn profiles(path: &str) -> Option<String> {
+    let profiles: serde_json::Value = serde_json::from_str(PROFILES).unwrap();
+    match path {
+        "profiles/" => Some(reply(200, PROFILES)),
+        "profiles/current" => Some(reply(200, &profiles[0].to_string())),
+        _ => None,
+    }
+}
 
 pub struct FakeDaemon {
     pub client: Client,
