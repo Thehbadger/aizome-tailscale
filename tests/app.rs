@@ -221,3 +221,55 @@ fn offers_other_accounts_when_logged_out() {
     let texts = wait_for(&mut h, shows("Or switch to"));
     position(&texts, "Choose an account");
 }
+
+#[test]
+fn clicking_this_devices_ip_copies_it() {
+    let daemon = connected(prefs_with(json!({})), || reply(500, ""));
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("Connected"));
+    let w = h.window();
+    assert!(h.click_text(w, "100.101.102.103"));
+    assert_eq!(h.platform.clipboard.as_deref(), Some("100.101.102.103"));
+    let texts = h.texts(w);
+    position(&texts, "Copied");
+    assert!(!texts.iter().any(|t| t == "100.101.102.103"), "{texts:?}");
+
+    h.advance(Duration::from_millis(1500));
+    let texts = h.texts(w);
+    position(&texts, "100.101.102.103");
+    assert!(!texts.iter().any(|t| t == "Copied"), "{texts:?}");
+}
+
+#[test]
+fn clicking_a_peers_ip_copies_it_and_resets_confirmation_timer() {
+    let daemon = connected(prefs_with(json!({})), || reply(500, ""));
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("Connected"));
+    let w = h.window();
+
+    assert!(h.click_text(w, "100.64.0.2"));
+    assert_eq!(h.platform.clipboard.as_deref(), Some("100.64.0.2"));
+    position(&h.texts(w), "Copied");
+
+    // Click another peer before the first confirmation expires: the first IP
+    // comes back and the previous timer is cancelled so it doesn't clear early.
+    h.advance(Duration::from_millis(1000));
+    assert!(h.click_text(w, "100.64.0.3"));
+    assert_eq!(h.platform.clipboard.as_deref(), Some("100.64.0.3"));
+    let texts = h.texts(w);
+    position(&texts, "100.64.0.2");
+    position(&texts, "Copied");
+    assert!(!texts.iter().any(|t| t == "100.64.0.3"), "{texts:?}");
+
+    // Past the first timer's deadline, the second confirmation is still up.
+    h.advance(Duration::from_millis(1000));
+    let texts = h.texts(w);
+    position(&texts, "Copied");
+    assert!(!texts.iter().any(|t| t == "100.64.0.3"), "{texts:?}");
+
+    // Once the second timer elapses, the IP returns.
+    h.advance(Duration::from_millis(500));
+    let texts = h.texts(w);
+    position(&texts, "100.64.0.3");
+    assert!(!texts.iter().any(|t| t == "Copied"), "{texts:?}");
+}

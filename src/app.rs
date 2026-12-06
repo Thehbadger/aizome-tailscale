@@ -2,6 +2,7 @@
 //! tailnet's other devices, the exit node and settings, kept in step with
 //! tailscaled by polling.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +14,8 @@ use crate::tailscale::{BackendState, Client, Error, Peer, Prefs, Profile, Settin
 
 /// How often the status is asked for.
 const POLL: Duration = Duration::from_millis(2500);
+/// How long a clicked IP shows that it was copied.
+const COPIED_FOR: Duration = Duration::from_millis(1500);
 const PEER_ROW: f64 = 30.0;
 /// What makes the user tailscaled's operator, so they can change things.
 const OPERATOR_COMMAND: &str = "sudo tailscale set --operator=$USER";
@@ -49,6 +52,10 @@ pub struct App {
     failure: Option<Arc<Error>>,
     /// Open the login page as soon as tailscaled has one.
     open_login: bool,
+    /// The IP just copied, while the confirmation is showing.
+    copied: Option<String>,
+    /// Timer clearing [`Self::copied`].
+    copied_timer: Option<TimerHandle>,
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +70,8 @@ pub enum Msg {
     Done(Result<Option<Prefs>, Arc<Error>>),
     OpenUrl(String),
     Copy(String),
+    CopyIp(String),
+    ClearCopied,
     Tab(usize),
     Dismiss,
 }
@@ -79,6 +88,8 @@ impl App {
             actions: 0,
             failure: None,
             open_login: false,
+            copied: None,
+            copied_timer: None,
         }
     }
 
@@ -198,6 +209,18 @@ impl Program for App {
             }
             Msg::OpenUrl(url) => cx.open_url(&url),
             Msg::Copy(text) => cx.set_clipboard_text(&text),
+            Msg::CopyIp(ip) => {
+                cx.set_clipboard_text(&ip);
+                if let Some(timer) = self.copied_timer.take() {
+                    cx.cancel(timer);
+                }
+                self.copied = Some(ip);
+                self.copied_timer = Some(cx.after(COPIED_FOR, Msg::ClearCopied));
+            }
+            Msg::ClearCopied => {
+                self.copied = None;
+                self.copied_timer = None;
+            }
             Msg::Tab(tab) => self.tab = tab,
             Msg::Dismiss => self.failure = None,
         }
@@ -243,21 +266,11 @@ impl App {
             BackendState::Running | BackendState::Starting | BackendState::Stopped
         );
         let tailnet = s.tailnet.as_ref().map_or("", |t| t.name.as_str());
-        let this = s
-            .this
-            .as_ref()
-            .filter(|_| !s.tailscale_ips.is_empty())
-            .map(|p| {
-                let ipv4 = s
-                    .tailscale_ips
-                    .iter()
-                    .find(|ip| ip.is_ipv4())
-                    .or(s.tailscale_ips.first());
-                (
-                    name(p).to_owned(),
-                    ipv4.map(ToString::to_string).unwrap_or_default(),
-                )
-            });
+        let this = s.this.as_ref().and_then(|p| {
+            let ip = primary_ip(&s.tailscale_ips)?;
+            let is_copied = self.copied.as_deref() == Some(ip.as_str());
+            Some((name(p).to_owned(), ip_button(ip, is_copied)))
+        });
         let switch = logged_in.then(|| {
             toggle(prefs.want_running)
                 .on_toggle(Msg::Connect)
@@ -362,9 +375,13 @@ impl App {
                 .into();
         }
         let peers = self.peers.clone();
+        let copied = self.copied.clone();
         column![
             count,
-            virtual_list(peers.len(), PEER_ROW, move |i| peer_row(&peers[i])).height(Fill)
+            virtual_list(peers.len(), PEER_ROW, move |i| {
+                peer_row(&peers[i], copied.as_deref())
+            })
+            .height(Fill)
         ]
         .spacing(12.0)
         .height(Fill)
@@ -499,7 +516,7 @@ fn header(
     role: Role,
     state: &str,
     detail: &str,
-    this: Option<(String, String)>,
+    this: Option<(String, Element<Msg>)>,
     switch: Option<Element<Msg>>,
 ) -> Element<Msg> {
     let mut left = vec![text(state.to_owned()).size(18.0).semibold().into()];
@@ -512,13 +529,10 @@ fn header(
     ];
     if let Some((name, ip)) = this {
         parts.push(
-            column![
-                text(name).semibold(),
-                text(ip).mono().tabular().role(Role::Text2).selectable()
-            ]
-            .spacing(2.0)
-            .align(Align::End)
-            .into(),
+            column![text(name).semibold(), ip]
+                .spacing(2.0)
+                .align(Align::End)
+                .into(),
         );
     }
     parts.extend(switch);
@@ -571,17 +585,12 @@ fn failure_banner(failure: &Error) -> Element<Msg> {
     .into()
 }
 
-fn peer_row(p: &Peer) -> Element<Msg> {
+fn peer_row(p: &Peer, copied: Option<&str>) -> Element<Msg> {
     let (dot, name_role) = if p.online {
         (Role::Success, Role::Text)
     } else {
         (Role::Faint, Role::Text3)
     };
-    let ip = p
-        .tailscale_ips
-        .iter()
-        .find(|ip| ip.is_ipv4())
-        .or(p.tailscale_ips.first());
     let mut parts: Vec<Element<Msg>> = vec![
         icon(Icon::Circle).size(10.0).role(dot).into(),
         text(name(p).to_owned()).role(name_role).into(),
@@ -594,14 +603,42 @@ fn peer_row(p: &Peer) -> Element<Msg> {
     if p.expired {
         parts.push(badge("Key expired").role(Role::Warning).into());
     }
-    parts.push(
-        text(ip.map(ToString::to_string).unwrap_or_default())
-            .mono()
-            .tabular()
-            .role(Role::Text2)
-            .into(),
-    );
+    if let Some(ip) = primary_ip(&p.tailscale_ips) {
+        let is_copied = copied == Some(ip.as_str());
+        parts.push(ip_button(ip, is_copied));
+    }
     layout::row(parts).spacing(8.0).padding([0.0, 8.0]).into()
+}
+
+/// An IP address that copies itself to the clipboard when clicked.
+fn ip_button(ip: String, copied: bool) -> Element<Msg> {
+    if copied {
+        button("Copied")
+            .plain()
+            .compact()
+            .icon(Icon::Check)
+            .on_press(Msg::CopyIp(ip))
+            .tooltip("Copied")
+            .into()
+    } else {
+        let label = format!("Copy {ip}");
+        button(ip.clone())
+            .plain()
+            .compact()
+            .mono()
+            .on_press(Msg::CopyIp(ip))
+            .tooltip("Click to copy")
+            .label(label)
+            .into()
+    }
+}
+
+/// The IPv4 address if there is one, otherwise the first address.
+fn primary_ip(ips: &[IpAddr]) -> Option<String> {
+    ips.iter()
+        .find(|ip| ip.is_ipv4())
+        .or(ips.first())
+        .map(ToString::to_string)
 }
 
 /// A device's MagicDNS name without the tailnet's suffix, or its host
