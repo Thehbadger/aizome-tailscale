@@ -333,6 +333,7 @@ impl App {
         }
 
         if is_logged_in {
+            elements.push(divider().into());
             elements.push(
                 segmented(["Devices", "Settings"], self.tab)
                     .on_select(Msg::Tab)
