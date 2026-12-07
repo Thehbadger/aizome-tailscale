@@ -52,7 +52,11 @@ enum ExitNodeEntry {
 enum SuggestionState {
     #[default]
     Idle,
+    /// Initial background lookup when opening the picker; renders nothing so
+    /// controls don't jump if tailscaled has no suggestion.
     Loading,
+    /// Explicit refresh triggered by the user from an existing suggestion card.
+    Refreshing,
     Ready(Option<ExitNodeSuggestion>),
 }
 
@@ -232,7 +236,11 @@ impl App {
             self.suggested_exit_node = SuggestionState::Ready(None);
             return;
         }
-        self.suggested_exit_node = SuggestionState::Loading;
+        self.suggested_exit_node = if probe {
+            SuggestionState::Refreshing
+        } else {
+            SuggestionState::Loading
+        };
         let (client, gen_id) = (self.client.clone(), self.suggestion_gen);
         cx.spawn(move || {
             let result = if probe {
@@ -249,7 +257,7 @@ impl Program for App {
     type Msg = Msg;
 
     fn info(&self) -> AppInfo {
-        AppInfo::new("dev.hbadger.SukumoTailscale", "Tailscale", "VPN").icon(Icon::Network)
+        AppInfo::new("dev.hbadger.AizomeTailscale", "Tailscale", "VPN").icon(Icon::Network)
     }
 
     fn launched(&mut self, cx: &mut Cx<Msg>) {
@@ -469,7 +477,12 @@ impl Program for App {
                     cx.skip_view_refresh();
                     return;
                 }
+                let unchanged =
+                    self.suggested_exit_node == SuggestionState::Loading && suggestion.is_none();
                 self.suggested_exit_node = SuggestionState::Ready(suggestion);
+                if unchanged {
+                    cx.skip_view_refresh();
+                }
             }
             Msg::SelectExitNode(id) => {
                 if self.acting {
@@ -837,10 +850,6 @@ impl App {
         }
         elements.push(layout::row(top).spacing(8.0).width(Fill).into());
 
-        if let Some(card) = self.render_suggested_exit_node_card(snapshot, selected_id.as_deref()) {
-            elements.push(card);
-        }
-
         if !self.mullvad_exit_nodes.is_empty() {
             elements.push(
                 segmented(["Tailnet", "Mullvad"], source as usize)
@@ -919,6 +928,10 @@ impl App {
             }
         }
 
+        if let Some(card) = self.render_suggested_exit_node_card(snapshot, selected_id.as_deref()) {
+            elements.push(card);
+        }
+
         let entries = Arc::new(self.filtered_exit_node_entries(source));
         let query_trimmed = self.exit_node_query.trim();
         let has_filters =
@@ -995,7 +1008,7 @@ impl App {
             .into()
     }
 
-    /// Suggested exit node banner shown at the top of the picker while
+    /// Suggested exit node banner shown below the picker's filter controls while
     /// unfiltered, backed by `GET /localapi/v0/suggest-exit-node`.
     fn render_suggested_exit_node_card(
         &self,
@@ -1006,8 +1019,8 @@ impl App {
             return None;
         }
         match &self.suggested_exit_node {
-            SuggestionState::Idle | SuggestionState::Ready(None) => None,
-            SuggestionState::Loading => Some(
+            SuggestionState::Idle | SuggestionState::Loading | SuggestionState::Ready(None) => None,
+            SuggestionState::Refreshing => Some(
                 container(
                     row![
                         icon(Icon::Zap).size(14.0).role(Role::Accent),

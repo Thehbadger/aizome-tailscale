@@ -22,6 +22,7 @@ fn connected(prefs: String, change: fn() -> String) -> FakeDaemon {
         ("GET", "status") => reply(200, RUNNING),
         ("GET", "prefs") => reply(200, &prefs),
         ("GET", accounts) if accounts.starts_with("profiles/") => profiles(accounts).unwrap(),
+        ("GET", "suggest-exit-node") => reply(200, "{}"),
         _ => change(),
     })
 }
@@ -283,6 +284,7 @@ fn connected_with(status: String, prefs: String, change: fn() -> String) -> Fake
         ("GET", "status") => reply(200, &status),
         ("GET", "prefs") => reply(200, &prefs),
         ("GET", accounts) if accounts.starts_with("profiles/") => profiles(accounts).unwrap(),
+        ("GET", "suggest-exit-node") => reply(200, "{}"),
         _ => change(),
     })
 }
@@ -415,8 +417,17 @@ fn submitting_search_selects_top_match_and_turn_off_clears_active_mullvad_node()
     open_settings(&mut h);
     wait_for(&mut h, shows("Use exit node"));
     open_exit_node_picker(&mut h);
+    wait_for(&mut h, shows("1 TAILNET EXIT NODE"));
     select_exit_node_source(&mut h, 1);
     wait_for(&mut h, shows("5 MULLVAD EXIT NODES"));
+
+    // Wait for the background suggestion lookup to finish before clicking controls.
+    assert!(h.settle(Duration::from_secs(5), |_| {
+        daemon
+            .requests()
+            .iter()
+            .any(|r| r.starts_with("GET /localapi/v0/suggest-exit-node "))
+    }));
 
     let w = h.window();
     let search = h.find_id(w, "exit-node-search").expect("search field");
