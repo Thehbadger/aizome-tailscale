@@ -33,7 +33,53 @@ fn parses_a_connected_status() {
     assert!(!phone.online && phone.expired);
     assert_eq!(phone.last_seen, "2026-11-30T22:15:00Z");
     assert!(phone.tags.is_empty());
+    assert!(!router.is_mullvad() && !phone.is_mullvad());
     assert_eq!(s.users[&phone.user_id].display_name, "Alice Example");
+}
+
+#[test]
+fn parses_mullvad_exit_nodes_and_their_locations() {
+    let mut raw: serde_json::Value = serde_json::from_str(RUNNING).unwrap();
+    raw["Peer"]["nodekey:4444444444444444444444444444444444444444444444444444444444444444"] = serde_json::json!({
+        "ID": "nMullvadUS1",
+        "HostName": "us-lax-wg-102",
+        "DNSName": "us-lax-wg-102.mullvad.ts.net.",
+        "OS": "linux",
+        "TailscaleIPs": ["100.108.108.45"],
+        "Tags": ["tag:mullvad-exit-node"],
+        "Online": true,
+        "ExitNodeOption": true,
+        "Location": {
+            "Country": "United States",
+            "CountryCode": "US",
+            "City": "Los Angeles, CA",
+            "CityCode": "LAX",
+            "Priority": 100
+        }
+    });
+    let s: Status = serde_json::from_value(raw).unwrap();
+    let mullvad = s
+        .peers
+        .values()
+        .find(|p| p.id == "nMullvadUS1")
+        .expect("mullvad peer");
+    assert!(mullvad.is_mullvad());
+    let loc = mullvad.location.as_ref().expect("location");
+    assert_eq!(loc.country, "United States");
+    assert_eq!(loc.country_code, "US");
+    assert_eq!(loc.city, "Los Angeles, CA");
+    assert_eq!(loc.city_code, "LAX");
+    assert_eq!(loc.priority, 100);
+
+    // Non-ASCII characters (like curly apostrophes in iOS/macOS hostnames)
+    // must not panic when checking the Mullvad suffix.
+    let unicode_peer: sukumo_tailscale::tailscale::Peer =
+        serde_json::from_value(serde_json::json!({
+            "HostName": "Alice\u{2019}s MacBook Pro",
+            "DNSName": "alices-macbook-pro.example-tailnet.ts.net.",
+        }))
+        .unwrap();
+    assert!(!unicode_peer.is_mullvad());
 }
 
 #[test]
@@ -164,4 +210,43 @@ fn advertising_an_exit_node_keeps_other_subnets() {
         body(&daemon.requests()[1]),
         serde_json::json!({"AdvertiseRoutes": ["10.0.0.0/8", "0.0.0.0/0", "::/0"], "AdvertiseRoutesSet": true})
     );
+}
+
+#[test]
+fn suggests_an_exit_node_and_handles_empty_suggestion() {
+    let daemon = FakeDaemon::start(|_, path| match path {
+        "suggest-exit-node" => reply(
+            200,
+            r#"{
+                "ID": "nMullvadNYC",
+                "Name": "us-nyc-wg-301.mullvad.ts.net.",
+                "Location": {
+                    "Country": "United States",
+                    "CountryCode": "US",
+                    "City": "New York, NY",
+                    "CityCode": "NYC",
+                    "Priority": 100
+                }
+            }"#,
+        ),
+        "suggest-exit-node?probe=true" => reply(200, r#"{"ID": "", "Name": ""}"#),
+        _ => reply(404, ""),
+    });
+
+    let suggestion = daemon
+        .client
+        .suggest_exit_node()
+        .unwrap()
+        .expect("suggestion");
+    assert_eq!(suggestion.id, "nMullvadNYC");
+    assert_eq!(suggestion.name, "us-nyc-wg-301.mullvad.ts.net.");
+    let loc = suggestion.location.expect("location");
+    assert_eq!(loc.city, "New York, NY");
+    assert_eq!(loc.country, "United States");
+
+    assert_eq!(daemon.client.suggest_exit_node_with_probe().unwrap(), None);
+
+    let requests = daemon.requests();
+    assert!(requests[0].starts_with("GET /localapi/v0/suggest-exit-node HTTP/1.0\r\n"));
+    assert!(requests[1].starts_with("GET /localapi/v0/suggest-exit-node?probe=true HTTP/1.0\r\n"));
 }

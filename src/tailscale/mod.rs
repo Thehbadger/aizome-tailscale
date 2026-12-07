@@ -65,6 +65,27 @@ impl Client {
         self.json("GET", "prefs", None)
     }
 
+    /// Ask tailscaled for a suggested exit node (`tailscale exit-node suggest`).
+    /// Returns `Ok(None)` when tailscaled has no exit node to suggest.
+    pub fn suggest_exit_node(&self) -> Result<Option<ExitNodeSuggestion>, Error> {
+        self.suggest_exit_node_inner(false)
+    }
+
+    /// Ask tailscaled for a suggested exit node after probing for fresh latency.
+    pub fn suggest_exit_node_with_probe(&self) -> Result<Option<ExitNodeSuggestion>, Error> {
+        self.suggest_exit_node_inner(true)
+    }
+
+    fn suggest_exit_node_inner(&self, probe: bool) -> Result<Option<ExitNodeSuggestion>, Error> {
+        let path = if probe {
+            "suggest-exit-node?probe=true"
+        } else {
+            "suggest-exit-node"
+        };
+        let suggestion: ExitNodeSuggestion = self.json("GET", path, None)?;
+        Ok((!suggestion.id.is_empty()).then_some(suggestion))
+    }
+
     /// Connect (`tailscale up`, keeping every setting).
     pub fn connect(&self) -> Result<Prefs, Error> {
         self.edit(json!({ "WantRunning": true, "WantRunningSet": true }))

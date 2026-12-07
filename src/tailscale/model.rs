@@ -107,6 +107,55 @@ pub struct Peer {
     pub expired: bool,
     #[serde(rename = "KeyExpiry")]
     pub key_expiry: Option<String>,
+    /// Geographic location, populated for location-based exit nodes such as
+    /// Mullvad VPN servers (`tailcfg.Location`).
+    #[serde(rename = "Location")]
+    pub location: Option<Location>,
+}
+
+impl Peer {
+    /// Whether this peer is a Mullvad VPN exit node rather than a device on a
+    /// tailnet.
+    pub fn is_mullvad(&self) -> bool {
+        let has_mullvad_suffix = |s: &str| {
+            let bytes = s.trim_end_matches('.').as_bytes();
+            const SUFFIX: &[u8] = b".mullvad.ts.net";
+            bytes.len() > SUFFIX.len()
+                && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+        };
+        has_mullvad_suffix(&self.dns_name)
+            || has_mullvad_suffix(&self.host_name)
+            || self.tags.iter().any(|t| t == "tag:mullvad-exit-node")
+            || self.os.eq_ignore_ascii_case("mullvad")
+    }
+}
+
+/// Geographic metadata on a peer (`tailcfg.Location`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Location {
+    #[serde(rename = "Country")]
+    pub country: String,
+    #[serde(rename = "CountryCode")]
+    pub country_code: String,
+    #[serde(rename = "City")]
+    pub city: String,
+    #[serde(rename = "CityCode")]
+    pub city_code: String,
+    #[serde(rename = "Priority")]
+    pub priority: i32,
+}
+
+/// `GET /localapi/v0/suggest-exit-node` (`apitype.ExitNodeSuggestionResponse`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ExitNodeSuggestion {
+    #[serde(rename = "ID")]
+    pub id: String,
+    #[serde(rename = "Name")]
+    pub name: String,
+    #[serde(rename = "Location")]
+    pub location: Option<Location>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

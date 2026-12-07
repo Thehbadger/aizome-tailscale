@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use aizome_kit::WindowState;
-use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
+use aizome_kit::sidestep_ui::{Modifiers, NamedKey, PointerButton};
 use aizome_kit::testing::Harness;
 use serde_json::json;
 use sukumo_tailscale::app::App;
@@ -173,6 +173,120 @@ fn logging_in_opens_the_login_page() {
     assert_eq!(h.platform.opened_urls, [url]);
 }
 
+/// Open the exit node picker from Settings.
+fn open_exit_node_picker(h: &mut Harness<App>) {
+    let w = h.window();
+    let button = h.find_id(w, "exit-node").expect("exit-node button");
+    h.click(w, button.center());
+}
+
+/// Switch the exit node picker's source (`0` for Tailnet, `1` for Mullvad).
+fn select_exit_node_source(h: &mut Harness<App>, index: usize) {
+    let w = h.window();
+    let seg = h
+        .find_id(w, "exit-node-source")
+        .expect("exit-node-source segmented control");
+    let fraction = if index == 0 { 0.25 } else { 0.75 };
+    h.click(w, (seg.x0 + seg.width() * fraction, seg.center().y).into());
+}
+
+/// `RUNNING` status augmented with several Mullvad VPN exit nodes.
+fn running_with_mullvad() -> String {
+    let mut status: serde_json::Value = serde_json::from_str(RUNNING).unwrap();
+    let peers = status["Peer"].as_object_mut().unwrap();
+    let mullvad_nodes = [
+        (
+            "nodekey:m1",
+            "nMullvadLAXLow",
+            "us-lax-wg-101",
+            "100.108.108.1",
+            "United States",
+            "US",
+            "Los Angeles, CA",
+            "LAX",
+            50,
+        ),
+        (
+            "nodekey:m2",
+            "nMullvadLAXHigh",
+            "us-lax-wg-102",
+            "100.108.108.2",
+            "United States",
+            "US",
+            "Los Angeles, CA",
+            "LAX",
+            100,
+        ),
+        (
+            "nodekey:m3",
+            "nMullvadNYC",
+            "us-nyc-wg-301",
+            "100.108.108.3",
+            "United States",
+            "US",
+            "New York, NY",
+            "NYC",
+            100,
+        ),
+        (
+            "nodekey:m4",
+            "nMullvadJP",
+            "jp-tyo-wg-201",
+            "100.108.108.4",
+            "Japan",
+            "JP",
+            "Tokyo",
+            "TYO",
+            100,
+        ),
+        (
+            "nodekey:m5",
+            "nMullvadNL",
+            "nl-ams-wg-001",
+            "100.108.108.5",
+            "Netherlands",
+            "NL",
+            "Amsterdam",
+            "AMS",
+            100,
+        ),
+    ];
+    for (key, id, host, ip, country, cc, city, city_code, priority) in mullvad_nodes {
+        peers.insert(
+            key.to_owned(),
+            json!({
+                "ID": id,
+                "HostName": host,
+                "DNSName": format!("{host}.mullvad.ts.net."),
+                "OS": "linux",
+                "TailscaleIPs": [ip],
+                "Tags": ["tag:mullvad-exit-node"],
+                "Online": true,
+                "ExitNode": false,
+                "ExitNodeOption": true,
+                "Location": {
+                    "Country": country,
+                    "CountryCode": cc,
+                    "City": city,
+                    "CityCode": city_code,
+                    "Priority": priority,
+                }
+            }),
+        );
+    }
+    status.to_string()
+}
+
+/// A connected daemon with a custom status JSON and prefs JSON.
+fn connected_with(status: String, prefs: String, change: fn() -> String) -> FakeDaemon {
+    FakeDaemon::start(move |method, path| match (method, path) {
+        ("GET", "status") => reply(200, &status),
+        ("GET", "prefs") => reply(200, &prefs),
+        ("GET", accounts) if accounts.starts_with("profiles/") => profiles(accounts).unwrap(),
+        _ => change(),
+    })
+}
+
 #[test]
 fn choosing_an_exit_node_asks_for_that_device() {
     let daemon = connected(prefs_with(json!({ "AdvertiseRoutes": null })), || {
@@ -182,12 +296,310 @@ fn choosing_an_exit_node_asks_for_that_device() {
     wait_for(&mut h, shows("Connected"));
     open_settings(&mut h);
     wait_for(&mut h, shows("None"));
-    // None, then router: the only device that may be an exit node.
-    choose(&mut h, "exit-node", 1);
+    open_exit_node_picker(&mut h);
+    wait_for(&mut h, shows("router"));
+    let w = h.window();
+    assert!(h.click_text(w, "router"));
     h.settle(Duration::from_secs(5), |_| !daemon.changes().is_empty());
     let changes = daemon.changes();
     assert_eq!(changes.len(), 1, "{changes:?}");
     assert_eq!(body(&changes[0])["ExitNodeID"], "nExit2CNTRL");
+}
+
+#[test]
+fn mullvad_exit_nodes_do_not_pollute_devices_or_tailnet_exit_nodes() {
+    let daemon = connected_with(
+        running_with_mullvad(),
+        prefs_with(json!({ "AdvertiseRoutes": null })),
+        || reply(500, ""),
+    );
+    let mut h = open(daemon.client.clone());
+    let texts = wait_for(&mut h, shows("Connected"));
+
+    // Devices tab only counts and shows tailnet devices, never Mullvad VPN nodes.
+    position(&texts, "1 OF 2 ONLINE");
+    position(&texts, "router");
+    position(&texts, "alices-iphone");
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("mullvad") || t.contains("us-lax") || t.contains("jp-tyo")),
+        "Mullvad nodes leaked into Devices tab: {texts:?}"
+    );
+
+    // Exit node picker defaults to Tailnet exit nodes so Mullvad nodes don't
+    // pollute the user's own exit nodes list.
+    open_settings(&mut h);
+    wait_for(&mut h, shows("Use exit node"));
+    open_exit_node_picker(&mut h);
+    let texts = wait_for(&mut h, shows("1 TAILNET EXIT NODE"));
+    position(&texts, "router");
+    position(&texts, "None");
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("us-lax") || t.contains("Tokyo") || t.contains("Amsterdam")),
+        "Mullvad nodes leaked into Tailnet exit nodes: {texts:?}"
+    );
+}
+
+#[test]
+fn filtering_mullvad_exit_nodes_by_country_city_and_search() {
+    let daemon = connected_with(
+        running_with_mullvad(),
+        prefs_with(json!({ "AdvertiseRoutes": null })),
+        || reply(200, &prefs_with(json!({ "ExitNodeID": "nMullvadJP" }))),
+    );
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("Connected"));
+    open_settings(&mut h);
+    wait_for(&mut h, shows("Use exit node"));
+    open_exit_node_picker(&mut h);
+    wait_for(&mut h, shows("1 TAILNET EXIT NODE"));
+
+    // Switch to Mullvad exit nodes: highest priority comes first within a city.
+    select_exit_node_source(&mut h, 1);
+    let texts = wait_for(&mut h, shows("5 MULLVAD EXIT NODES"));
+    assert!(
+        position(&texts, "us-lax-wg-102") < position(&texts, "us-lax-wg-101"),
+        "expected higher-priority server first: {texts:?}"
+    );
+
+    // Filter by country: "All countries", "Japan", "Netherlands", "United States" (index 3).
+    choose(&mut h, "exit-node-country", 3);
+    let texts = wait_for(&mut h, shows("3 OF 5 MATCHING"));
+    position(&texts, "us-lax-wg-102");
+    position(&texts, "us-nyc-wg-301");
+    assert!(!texts.iter().any(|t| t == "jp-tyo-wg-201"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "nl-ams-wg-001"), "{texts:?}");
+
+    // Filter by city within United States: "All cities", "Los Angeles, CA", "New York, NY" (index 2).
+    choose(&mut h, "exit-node-city", 2);
+    let texts = wait_for(&mut h, shows("1 OF 5 MATCHING"));
+    position(&texts, "us-nyc-wg-301");
+    assert!(!texts.iter().any(|t| t == "us-lax-wg-102"), "{texts:?}");
+
+    // Reset filters by typing a non-matching query and pressing Clear filters.
+    let w = h.window();
+    let search = h.find_id(w, "exit-node-search").expect("search field");
+    h.click(w, search.center());
+    h.type_text(w, "mars");
+    wait_for(&mut h, shows("No matching exit nodes."));
+    assert!(h.click_text(w, "Clear filters"));
+    wait_for(&mut h, shows("5 MULLVAD EXIT NODES"));
+
+    // Filter by search text (city + country code) and click the result.
+    let search = h.find_id(w, "exit-node-search").expect("search field");
+    h.click(w, search.center());
+    h.type_text(w, "jp tokyo");
+    let texts = wait_for(&mut h, shows("1 OF 5 MATCHING"));
+    position(&texts, "Tokyo, Japan");
+    position(&texts, "jp-tyo-wg-201");
+    assert!(h.click_text(w, "jp-tyo-wg-201"));
+
+    h.settle(Duration::from_secs(5), |_| !daemon.changes().is_empty());
+    let changes = daemon.changes();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(body(&changes[0])["ExitNodeID"], "nMullvadJP");
+}
+
+#[test]
+fn submitting_search_selects_top_match_and_turn_off_clears_active_mullvad_node() {
+    let daemon = connected_with(
+        running_with_mullvad(),
+        prefs_with(json!({ "AdvertiseRoutes": null })),
+        || reply(200, &prefs_with(json!({ "ExitNodeID": "nMullvadNL" }))),
+    );
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("Connected"));
+    open_settings(&mut h);
+    wait_for(&mut h, shows("Use exit node"));
+    open_exit_node_picker(&mut h);
+    select_exit_node_source(&mut h, 1);
+    wait_for(&mut h, shows("5 MULLVAD EXIT NODES"));
+
+    let w = h.window();
+    let search = h.find_id(w, "exit-node-search").expect("search field");
+    h.click(w, search.center());
+    h.type_text(w, "amsterdam");
+    wait_for(&mut h, shows("1 OF 5 MATCHING"));
+    h.named(w, NamedKey::Enter, Modifiers::NONE);
+
+    h.settle(Duration::from_secs(5), |_| !daemon.changes().is_empty());
+    assert_eq!(body(&daemon.changes()[0])["ExitNodeID"], "nMullvadNL");
+
+    // With a Mullvad exit node active, Settings shows its city + node name,
+    // opening the picker starts on the Mullvad source, and Turn off clears it.
+    let daemon = connected_with(
+        running_with_mullvad(),
+        prefs_with(json!({ "ExitNodeID": "nMullvadJP", "AdvertiseRoutes": null })),
+        || reply(200, &prefs_with(json!({ "ExitNodeID": "" }))),
+    );
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("Connected"));
+    open_settings(&mut h);
+    wait_for(&mut h, shows("Tokyo · jp-tyo-wg-201"));
+    open_exit_node_picker(&mut h);
+    wait_for(&mut h, shows("5 MULLVAD EXIT NODES"));
+    let w = h.window();
+    assert!(h.click_text(w, "Turn off"));
+    h.settle(Duration::from_secs(5), |_| !daemon.changes().is_empty());
+    assert_eq!(body(&daemon.changes()[0])["ExitNodeID"], "");
+}
+
+#[test]
+fn exit_node_picker_shows_suggested_exit_node_and_can_use_or_refresh_it() {
+    let status = running_with_mullvad();
+    let prefs = prefs_with(json!({ "AdvertiseRoutes": null }));
+    let daemon = FakeDaemon::start(move |method, path| match (method, path) {
+        ("GET", "status") => reply(200, &status),
+        ("GET", "prefs") => reply(200, &prefs),
+        ("GET", accounts) if accounts.starts_with("profiles/") => profiles(accounts).unwrap(),
+        ("GET", "suggest-exit-node") => reply(
+            200,
+            r#"{
+                "ID": "nMullvadNYC",
+                "Name": "us-nyc-wg-301.mullvad.ts.net.",
+                "Location": {
+                    "Country": "United States",
+                    "CountryCode": "US",
+                    "City": "New York, NY",
+                    "CityCode": "NYC",
+                    "Priority": 100
+                }
+            }"#,
+        ),
+        ("GET", "suggest-exit-node?probe=true") => reply(
+            200,
+            r#"{
+                "ID": "nMullvadJP",
+                "Name": "jp-tyo-wg-201.mullvad.ts.net.",
+                "Location": {
+                    "Country": "Japan",
+                    "CountryCode": "JP",
+                    "City": "Tokyo",
+                    "CityCode": "TYO",
+                    "Priority": 100
+                }
+            }"#,
+        ),
+        ("PATCH", "prefs") => reply(200, &prefs_with(json!({ "ExitNodeID": "nMullvadJP" }))),
+        _ => reply(500, ""),
+    });
+
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("Connected"));
+    open_settings(&mut h);
+    wait_for(&mut h, shows("Use exit node"));
+    open_exit_node_picker(&mut h);
+
+    // Initial suggestion loads automatically when opening the picker.
+    let texts = wait_for(&mut h, shows("Suggested"));
+    position(&texts, "New York, NY, United States");
+    position(&texts, "us-nyc-wg-301");
+    position(&texts, "Use");
+
+    // Refresh probes tailscaled for an updated suggestion.
+    let w = h.window();
+    let refresh = h
+        .find_id(w, "exit-node-suggest-refresh")
+        .expect("refresh suggestion button");
+    h.click(w, refresh.center());
+    let texts = wait_for(&mut h, shows("Tokyo, Japan"));
+    position(&texts, "jp-tyo-wg-201");
+
+    // Clicking Use selects the suggested exit node.
+    let use_btn = h
+        .find_id(w, "use-suggested-exit-node")
+        .expect("use suggested button");
+    h.click(w, use_btn.center());
+    h.settle(Duration::from_secs(5), |_| !daemon.changes().is_empty());
+    assert_eq!(body(&daemon.changes()[0])["ExitNodeID"], "nMullvadJP");
+
+    // When the suggested node is already active, the card shows Active instead of Use.
+    let status = running_with_mullvad();
+    let prefs = prefs_with(json!({ "ExitNodeID": "nMullvadNYC", "AdvertiseRoutes": null }));
+    let daemon = FakeDaemon::start(move |method, path| match (method, path) {
+        ("GET", "status") => reply(200, &status),
+        ("GET", "prefs") => reply(200, &prefs),
+        ("GET", accounts) if accounts.starts_with("profiles/") => profiles(accounts).unwrap(),
+        ("GET", "suggest-exit-node") => reply(
+            200,
+            r#"{"ID": "nMullvadNYC", "Name": "us-nyc-wg-301.mullvad.ts.net."}"#,
+        ),
+        _ => reply(500, ""),
+    });
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("Connected"));
+    open_settings(&mut h);
+    wait_for(&mut h, shows("New York, NY · us-nyc-wg-301"));
+    open_exit_node_picker(&mut h);
+    let texts = wait_for(&mut h, shows("Active"));
+    position(&texts, "Suggested");
+    assert!(!texts.iter().any(|t| t == "Use"), "{texts:?}");
+}
+
+#[test]
+fn dragging_exit_node_scrollbar_scrolls_without_selecting_a_node() {
+    let mut status: serde_json::Value = serde_json::from_str(RUNNING).unwrap();
+    let peers = status["Peer"].as_object_mut().unwrap();
+    for i in 0..40 {
+        let host = format!("se-sto-wg-{i:02}");
+        peers.insert(
+            format!("nodekey:scroll-{i}"),
+            json!({
+                "ID": format!("nScroll{i:02}"),
+                "HostName": host,
+                "DNSName": format!("{host}.mullvad.ts.net."),
+                "OS": "linux",
+                "TailscaleIPs": [format!("100.108.1.{i}")],
+                "Tags": ["tag:mullvad-exit-node"],
+                "Online": true,
+                "ExitNode": false,
+                "ExitNodeOption": true,
+                "Location": {
+                    "Country": "Sweden",
+                    "CountryCode": "SE",
+                    "City": "Stockholm",
+                    "CityCode": "STO",
+                    "Priority": 100 - i,
+                }
+            }),
+        );
+    }
+
+    let daemon = connected_with(
+        status.to_string(),
+        prefs_with(json!({ "AdvertiseRoutes": null })),
+        || reply(200, &prefs_with(json!({}))),
+    );
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("Connected"));
+    open_settings(&mut h);
+    wait_for(&mut h, shows("Use exit node"));
+    open_exit_node_picker(&mut h);
+    select_exit_node_source(&mut h, 1);
+    let initial = wait_for(&mut h, shows("40 MULLVAD EXIT NODES"));
+    position(&initial, "se-sto-wg-00");
+    assert!(!initial.iter().any(|t| t == "se-sto-wg-39"), "{initial:?}");
+
+    // Drag the vertical scrollbar thumb from the top of the list to the bottom.
+    let w = h.window();
+    let list = h.find_id(w, "exit-node-list").expect("exit-node-list");
+    let bar_x = list.x1 - 5.0;
+    h.press(w, (bar_x, list.y0 + 10.0).into(), PointerButton::Left, 1);
+    h.move_to(w, (bar_x, list.y1 - 10.0).into());
+    h.release(w, (bar_x, list.y1 - 10.0).into(), PointerButton::Left);
+    h.settle(Duration::from_millis(50), |_| false);
+
+    // Dragging the scrollbar must not select any exit node and must scroll to the bottom.
+    assert!(daemon.changes().is_empty(), "{:?}", daemon.changes());
+    let scrolled = h.texts(w);
+    position(&scrolled, "se-sto-wg-39");
+    assert!(
+        !scrolled.iter().any(|t| t == "se-sto-wg-00"),
+        "{scrolled:?}"
+    );
 }
 
 #[test]
