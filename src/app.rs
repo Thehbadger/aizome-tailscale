@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aizome_kit::WindowState;
 use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout;
 use aizome_kit::{column, row};
@@ -57,6 +58,10 @@ pub struct App {
     copied: Option<String>,
     /// Timer clearing [`Self::copied`].
     copied_timer: Option<TimerHandle>,
+    /// Timer asking tailscaled for updates while the window is shown.
+    poll_timer: Option<TimerHandle>,
+    /// Whether the desktop isn't showing the window.
+    suspended: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +96,22 @@ impl App {
             open_login: false,
             copied: None,
             copied_timer: None,
+            poll_timer: None,
+            suspended: false,
+        }
+    }
+
+    /// Keep the poll timer running only while the window is shown, or while
+    /// waiting for a login URL to open. This needs to be updates everytime `self.suspended` or `self.open_login` is modified.
+    fn sync_poll_timer(&mut self, cx: &mut Cx<Msg>) {
+        let should_poll = !self.suspended || self.open_login;
+        match (should_poll, self.poll_timer) {
+            (true, None) => self.poll_timer = Some(cx.every(POLL, Msg::Poll)),
+            (false, Some(timer)) => {
+                cx.cancel(timer);
+                self.poll_timer = None;
+            }
+            _ => {}
         }
     }
 
@@ -145,13 +166,26 @@ impl Program for App {
                 .min_size(380.0, 360.0),
         );
         cx.send(Msg::Poll);
-        cx.every(POLL, Msg::Poll);
+        self.sync_poll_timer(cx);
+    }
+
+    fn window_state(&mut self, _window: WindowKey, state: WindowState, cx: &mut Cx<Msg>) {
+        if self.suspended == state.suspended {
+            return;
+        }
+        self.suspended = state.suspended;
+        self.sync_poll_timer(cx);
+        if !self.suspended {
+            self.poll(cx);
+        }
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         match msg {
             Msg::Poll => {
-                self.poll(cx);
+                if !self.suspended || self.open_login {
+                    self.poll(cx);
+                }
                 cx.skip_view_refresh();
             }
             Msg::Polled(actions, polled) => {
@@ -165,8 +199,10 @@ impl Program for App {
                     let s = &snapshot.status;
                     if s.backend_state == BackendState::Running {
                         self.open_login = false;
+                        self.sync_poll_timer(cx);
                     } else if self.open_login && !s.auth_url.is_empty() {
                         self.open_login = false;
+                        self.sync_poll_timer(cx);
                         cx.open_url(&s.auth_url);
                     }
                 }
@@ -174,7 +210,15 @@ impl Program for App {
                     .as_ref()
                     .map(|snapshot| snapshot.status.peers.values().cloned().collect())
                     .unwrap_or_default();
-                peers.sort_by_cached_key(|p| (!p.online, name(p).to_lowercase()));
+                peers.sort_by_cached_key(|p| (!p.online, name(p).to_lowercase(), p.id.clone()));
+                if self
+                    .state
+                    .as_ref()
+                    .is_some_and(|old| same_polled(old, &self.peers, &polled, &peers))
+                {
+                    cx.skip_view_refresh();
+                    return;
+                }
 
                 self.peers = Arc::new(peers);
                 self.state = Some(polled);
@@ -191,6 +235,7 @@ impl Program for App {
             }
             Msg::Login => {
                 self.open_login = true;
+                self.sync_poll_timer(cx);
                 self.act(cx, |c| c.login().map(|()| None));
             }
             Msg::Done(done) => {
@@ -205,6 +250,7 @@ impl Program for App {
                     Err(e) => {
                         self.failure = Some(e);
                         self.open_login = false;
+                        self.sync_poll_timer(cx);
                     }
                 }
                 self.poll(cx);
@@ -676,4 +722,48 @@ fn account(p: &Profile) -> String {
     } else {
         format!("{user} · {tailnet}")
     }
+}
+
+/// Whether two polled results show the same thing in the window. Ignores
+/// traffic and connection counters (such as `rx_bytes` and `tx_bytes`) that
+/// change while Tailscale is active without affecting the view.
+fn same_polled(
+    old: &PolledState,
+    old_peers: &[Peer],
+    new: &PolledState,
+    new_peers: &[Peer],
+) -> bool {
+    match (old, new) {
+        (Ok(a), Ok(b)) => same_snapshot(a, old_peers, b, new_peers),
+        (Err(a), Err(b)) => a.to_string() == b.to_string(),
+        _ => false,
+    }
+}
+
+fn same_snapshot(a: &Snapshot, a_peers: &[Peer], b: &Snapshot, b_peers: &[Peer]) -> bool {
+    let (sa, sb) = (&a.status, &b.status);
+    sa.backend_state == sb.backend_state
+        && sa.auth_url == sb.auth_url
+        && sa.tailscale_ips == sb.tailscale_ips
+        && sa.this_device.as_ref().map(name) == sb.this_device.as_ref().map(name)
+        && sa.tailnet.as_ref().map(|t| t.name.as_str())
+            == sb.tailnet.as_ref().map(|t| t.name.as_str())
+        && sa.health == sb.health
+        && a.prefs == b.prefs
+        && a.profiles == b.profiles
+        && a.current == b.current
+        && a_peers.len() == b_peers.len()
+        && a_peers.iter().zip(b_peers).all(|(x, y)| same_peer(x, y))
+}
+
+fn same_peer(a: &Peer, b: &Peer) -> bool {
+    a.id == b.id
+        && a.dns_name == b.dns_name
+        && a.host_name == b.host_name
+        && a.os == b.os
+        && a.tailscale_ips == b.tailscale_ips
+        && a.online == b.online
+        && a.exit_node == b.exit_node
+        && a.exit_node_option == b.exit_node_option
+        && a.expired == b.expired
 }

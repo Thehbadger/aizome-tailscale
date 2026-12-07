@@ -4,9 +4,10 @@
 mod support;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use aizome_kit::WindowState;
 use aizome_kit::sidestep_ui::{Modifiers, NamedKey};
 use aizome_kit::testing::Harness;
 use serde_json::json;
@@ -272,4 +273,108 @@ fn clicking_a_peers_ip_copies_it_and_resets_confirmation_timer() {
     let texts = h.texts(w);
     position(&texts, "100.64.0.3");
     assert!(!texts.iter().any(|t| t == "Copied"), "{texts:?}");
+}
+
+#[test]
+fn unchanged_polls_skip_view_refresh_even_when_traffic_counters_change() {
+    let bytes = Arc::new(AtomicU64::new(0));
+    let all_online = Arc::new(AtomicBool::new(false));
+    let (bytes_seen, online_seen) = (bytes.clone(), all_online.clone());
+    let daemon = FakeDaemon::start(move |method, path| match (method, path) {
+        ("GET", "status") => {
+            let mut status: serde_json::Value = serde_json::from_str(RUNNING).unwrap();
+            let n = bytes_seen.fetch_add(1024, Ordering::SeqCst);
+            status["Self"]["RxBytes"] = json!(n);
+            status["Self"]["TxBytes"] = json!(n * 2);
+            if let Some(peers) = status["Peer"].as_object_mut() {
+                for peer in peers.values_mut() {
+                    peer["RxBytes"] = json!(n);
+                    peer["TxBytes"] = json!(n * 2);
+                    if online_seen.load(Ordering::SeqCst) {
+                        peer["Online"] = json!(true);
+                    }
+                }
+            }
+            reply(200, &status.to_string())
+        }
+        ("GET", "prefs") => reply(200, &prefs_with(json!({}))),
+        ("GET", accounts) if accounts.starts_with("profiles/") => profiles(accounts).unwrap(),
+        _ => reply(500, ""),
+    });
+
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("1 OF 2 ONLINE"));
+    h.platform.damage.clear();
+
+    // Advance through two full poll intervals: the second poll can only start
+    // once the first one's Msg::Polled has been handled, proving at least one
+    // unchanged poll completed without triggering any redraw damage.
+    let before = daemon.requests().len();
+    h.advance(Duration::from_millis(2500));
+    assert!(h.settle(Duration::from_secs(5), |_| daemon.requests().len()
+        >= before + 4));
+    h.advance(Duration::from_millis(2500));
+    assert!(h.settle(Duration::from_secs(5), |_| daemon.requests().len()
+        >= before + 8));
+    h.settle(Duration::from_millis(50), |_| false);
+    assert!(h.platform.damage.is_empty(), "{:?}", h.platform.damage);
+
+    // Once a rendered field actually changes, the next poll updates the view.
+    all_online.store(true, Ordering::SeqCst);
+    h.advance(Duration::from_millis(2500));
+    wait_for(&mut h, shows("2 OF 2 ONLINE"));
+    assert!(!h.platform.damage.is_empty());
+}
+
+#[test]
+fn suspending_the_window_pauses_polling_and_resuming_polls_immediately() {
+    let all_online = Arc::new(AtomicBool::new(false));
+    let online_seen = all_online.clone();
+    let daemon = FakeDaemon::start(move |method, path| match (method, path) {
+        ("GET", "status") => {
+            let mut status: serde_json::Value = serde_json::from_str(RUNNING).unwrap();
+            if online_seen.load(Ordering::SeqCst)
+                && let Some(peers) = status["Peer"].as_object_mut()
+            {
+                for peer in peers.values_mut() {
+                    peer["Online"] = json!(true);
+                }
+            }
+            reply(200, &status.to_string())
+        }
+        ("GET", "prefs") => reply(200, &prefs_with(json!({}))),
+        ("GET", accounts) if accounts.starts_with("profiles/") => profiles(accounts).unwrap(),
+        _ => reply(500, ""),
+    });
+
+    let mut h = open(daemon.client.clone());
+    wait_for(&mut h, shows("1 OF 2 ONLINE"));
+    let w = h.window();
+    assert_eq!(h.platform.pending_timers(), 1);
+
+    // Suspending cancels the poll timer and stops further requests.
+    h.window_state(
+        w,
+        WindowState {
+            suspended: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(h.platform.pending_timers(), 0);
+    let requests_before = daemon.requests().len();
+    all_online.store(true, Ordering::SeqCst);
+    h.advance(Duration::from_secs(10));
+    h.settle(Duration::from_millis(50), |_| false);
+    assert_eq!(daemon.requests().len(), requests_before);
+
+    // Resuming restarts the timer and polls immediately without waiting for POLL.
+    h.window_state(
+        w,
+        WindowState {
+            suspended: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(h.platform.pending_timers(), 1);
+    wait_for(&mut h, shows("2 OF 2 ONLINE"));
 }

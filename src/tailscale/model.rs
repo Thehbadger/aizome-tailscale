@@ -130,7 +130,7 @@ pub struct Tailnet {
 }
 
 /// `tailcfg.UserProfile`.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct User {
     #[serde(rename = "ID")]
@@ -142,7 +142,7 @@ pub struct User {
 }
 
 /// `GET /localapi/v0/prefs`: the settings the app shows (`ipn.Prefs`).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
     #[serde(rename = "WantRunning")]
@@ -183,7 +183,7 @@ impl Prefs {
 pub(crate) const DEFAULT_ROUTES: [&str; 2] = ["0.0.0.0/0", "::/0"];
 
 /// An account this device can switch to (`ipn.LoginProfile`).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Profile {
     #[serde(rename = "ID")]
@@ -196,7 +196,7 @@ pub struct Profile {
     pub user: User,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct NetworkProfile {
     #[serde(rename = "MagicDNSName")]
