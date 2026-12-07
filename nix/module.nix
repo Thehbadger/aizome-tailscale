@@ -7,16 +7,16 @@ self:
   ...
 }:
 let
-  cfg = config.programs.sukumo-tailscale;
+  cfg = config.programs.aizome-tailscale;
 in
 {
-  options.programs.sukumo-tailscale = {
-    enable = lib.mkEnableOption "sukumo-tailscale, a window for controlling Tailscale";
+  options.programs.aizome-tailscale = {
+    enable = lib.mkEnableOption "aizome-tailscale, a window for controlling Tailscale";
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "sukumo-tailscale.packages.\${system}.default";
-      description = "The sukumo-tailscale package to install.";
+      defaultText = lib.literalExpression "aizome-tailscale.packages.\${system}.default";
+      description = "The aizome-tailscale package to install.";
     };
     operator = lib.mkOption {
       type = lib.types.nullOr lib.types.str;

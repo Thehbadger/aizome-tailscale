@@ -1,5 +1,5 @@
 {
-  description = "A Tailscale control app on Sukumo and aizome-kit";
+  description = "A Tailscale control app on Aizome-kit";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

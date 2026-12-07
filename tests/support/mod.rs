@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use sukumo_tailscale::tailscale::Client;
+use aizome_tailscale::tailscale::Client;
 
 pub const RUNNING: &str = include_str!("../fixtures/status-running.json");
 pub const NEEDS_LOGIN: &str = include_str!("../fixtures/status-needs-login.json");

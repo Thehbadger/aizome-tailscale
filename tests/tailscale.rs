@@ -6,7 +6,7 @@ mod support;
 
 use std::net::IpAddr;
 
-use sukumo_tailscale::tailscale::{BackendState, Client, Error, Prefs, Setting, Status};
+use aizome_tailscale::tailscale::{BackendState, Client, Error, Prefs, Setting, Status};
 use support::{FakeDaemon, NEEDS_LOGIN, PREFS, RUNNING, body, reply, socket_path};
 
 #[test]
@@ -73,7 +73,7 @@ fn parses_mullvad_exit_nodes_and_their_locations() {
 
     // Non-ASCII characters (like curly apostrophes in iOS/macOS hostnames)
     // must not panic when checking the Mullvad suffix.
-    let unicode_peer: sukumo_tailscale::tailscale::Peer =
+    let unicode_peer: aizome_tailscale::tailscale::Peer =
         serde_json::from_value(serde_json::json!({
             "HostName": "Alice\u{2019}s MacBook Pro",
             "DNSName": "alices-macbook-pro.example-tailnet.ts.net.",

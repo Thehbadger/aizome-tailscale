@@ -10,9 +10,9 @@ use std::time::Duration;
 use aizome_kit::WindowState;
 use aizome_kit::sidestep_ui::{Modifiers, NamedKey, PointerButton};
 use aizome_kit::testing::Harness;
+use aizome_tailscale::app::App;
+use aizome_tailscale::tailscale::Client;
 use serde_json::json;
-use sukumo_tailscale::app::App;
-use sukumo_tailscale::tailscale::Client;
 use support::{FakeDaemon, NEEDS_LOGIN, RUNNING, body, prefs_with, profiles, reply};
 
 /// A connected daemon whose prefs are `prefs`, answering changes with

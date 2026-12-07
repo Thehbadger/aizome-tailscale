@@ -6,7 +6,7 @@
   xkeyboard-config,
 }:
 let
-  # Sukumo opens fontconfig with dlopen and reads XKB's keymaps and X11's
+  # Aizome opens fontconfig with dlopen and reads XKB's keymaps and X11's
   # compose tables at run time. These say where, read when its engine is
   # compiled, so the program needs no wrapper.
   env = {
@@ -16,7 +16,7 @@ let
   };
 in
 rustPlatform.buildRustPackage {
-  pname = "sukumo-tailscale";
+  pname = "aizome-tailscale";
   version = "0.1.0";
 
   src = lib.fileset.toSource {
@@ -41,15 +41,15 @@ rustPlatform.buildRustPackage {
   inherit env;
 
   postInstall = ''
-    install -Dm644 data/dev.hbadger.SukumoTailscale.desktop -t $out/share/applications
+    install -Dm644 data/dev.hbadger.AizomeTailscale.desktop -t $out/share/applications
   '';
 
   # For the development shell, which compiles the engine the same way.
   passthru = { inherit env; };
 
   meta = {
-    description = "Control Tailscale from a native Wayland window, on Sukumo";
-    mainProgram = "sukumo-tailscale";
+    description = "Control Tailscale from a native Wayland window";
+    mainProgram = "aizome-tailscale";
     platforms = lib.platforms.linux;
   };
 }
