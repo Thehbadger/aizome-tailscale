@@ -17,7 +17,7 @@ fn parses_a_connected_status() {
         s.tailscale_ips[0],
         "100.101.102.103".parse::<IpAddr>().unwrap()
     );
-    let this = s.this.as_ref().unwrap();
+    let this = s.this_device.as_ref().unwrap();
     assert_eq!(this.dns_name, "laptop.example-tailnet.ts.net.");
     assert_eq!(s.tailnet.as_ref().unwrap().name, "alice@example.com");
     assert_eq!(s.exit_node.as_ref().unwrap().id, "nExit2CNTRL");

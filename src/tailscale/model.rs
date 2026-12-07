@@ -16,14 +16,14 @@ pub struct Status {
     pub version: String,
     #[serde(rename = "BackendState")]
     pub backend_state: BackendState,
-    /// Where to log in, while a login is waiting for the user.
+    /// Where to log in, while a login is waiting for the user. Normally this is an empty string, as we don't need to perform the login flow.
     #[serde(rename = "AuthURL")]
     pub auth_url: String,
     #[serde(rename = "TailscaleIPs", deserialize_with = "nullable")]
     pub tailscale_ips: Vec<IpAddr>,
     /// This device.
     #[serde(rename = "Self")]
-    pub this: Option<Peer>,
+    pub this_device: Option<Peer>,
     /// The exit node traffic goes through, when one is in use.
     #[serde(rename = "ExitNodeStatus")]
     pub exit_node: Option<ExitNodeStatus>,

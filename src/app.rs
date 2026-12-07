@@ -32,22 +32,23 @@ pub struct Snapshot {
 }
 
 /// A snapshot, or why there isn't one.
-type Polled = Result<Arc<Snapshot>, Arc<Error>>;
+type PolledState = Result<Arc<Snapshot>, Arc<Error>>;
 
 pub struct App {
     client: Client,
     /// The last status and settings, or why there aren't any; `None`
     /// before the first.
-    state: Option<Polled>,
+    state: Option<PolledState>,
     /// The peers, online first, then by name.
     peers: Arc<Vec<Peer>>,
     /// 0 for the devices, 1 for the settings.
     tab: usize,
+    /// Denotes if a state request is already in flight.
     asking: bool,
     acting: bool,
     /// How many actions have finished: a poll asked before the last one
     /// finished may be from before it, and is asked again.
-    actions: u64,
+    action_counter: u64,
     /// Why the last action failed, until the next one or a dismissal.
     failure: Option<Arc<Error>>,
     /// Open the login page as soon as tailscaled has one.
@@ -61,7 +62,7 @@ pub struct App {
 #[derive(Clone, Debug)]
 pub enum Msg {
     Poll,
-    Polled(u64, Polled),
+    Polled(u64, PolledState),
     Connect(bool),
     Set(Setting),
     /// Switch to the account with this [`Profile::id`].
@@ -85,7 +86,7 @@ impl App {
             tab: 0,
             asking: false,
             acting: false,
-            actions: 0,
+            action_counter: 0,
             failure: None,
             open_login: false,
             copied: None,
@@ -100,7 +101,7 @@ impl App {
             return;
         }
         self.asking = true;
-        let (client, actions) = (self.client.clone(), self.actions);
+        let (client, actions) = (self.client.clone(), self.action_counter);
         cx.spawn(move || {
             let polled = (|| {
                 Ok(Snapshot {
@@ -155,7 +156,7 @@ impl Program for App {
             }
             Msg::Polled(actions, polled) => {
                 self.asking = false;
-                if actions != self.actions {
+                if actions != self.action_counter {
                     self.poll(cx);
                     cx.skip_view_refresh();
                     return;
@@ -174,6 +175,7 @@ impl Program for App {
                     .map(|snapshot| snapshot.status.peers.values().cloned().collect())
                     .unwrap_or_default();
                 peers.sort_by_cached_key(|p| (!p.online, name(p).to_lowercase()));
+
                 self.peers = Arc::new(peers);
                 self.state = Some(polled);
             }
@@ -193,7 +195,7 @@ impl Program for App {
             }
             Msg::Done(done) => {
                 self.acting = false;
-                self.actions += 1;
+                self.action_counter += 1;
                 match done {
                     Ok(prefs) => {
                         if let (Some(new), Some(Ok(snapshot))) = (prefs, &mut self.state) {
@@ -237,7 +239,7 @@ impl Program for App {
                 None,
                 None,
             ),
-            Some(Ok(snapshot)) => self.connected(snapshot),
+            Some(Ok(snapshot)) => self.render_main_view(snapshot),
         };
         container(body)
             .padding(16.0)
@@ -248,64 +250,44 @@ impl Program for App {
 }
 
 impl App {
-    fn connected(&self, snapshot: &Snapshot) -> Element<Msg> {
-        let (s, prefs) = (&snapshot.status, &snapshot.prefs);
-        let (state_icon, role, state) = match s.backend_state {
-            BackendState::Running => (Icon::CircleCheck, Role::Success, "Connected"),
-            BackendState::Starting => (Icon::CircleDot, Role::Warning, "Connecting…"),
-            BackendState::Stopped => (Icon::CircleMinus, Role::Text3, "Disconnected"),
-            BackendState::NeedsLogin => (Icon::CircleMinus, Role::Text3, "Logged out"),
-            BackendState::NeedsMachineAuth => {
-                (Icon::CircleAlert, Role::Warning, "Waiting for approval")
-            }
-            BackendState::NoState => (Icon::CircleDot, Role::Text3, "Starting…"),
-            BackendState::Unknown => (Icon::CircleQuestionMark, Role::Text3, "Unknown state"),
-        };
-        let logged_in = matches!(
-            s.backend_state,
+    /// Renders the main view of the application.
+    fn render_main_view(&self, snapshot: &Snapshot) -> Element<Msg> {
+        let (status, prefs) = (&snapshot.status, &snapshot.prefs);
+        let is_logged_in = matches!(
+            status.backend_state,
             BackendState::Running | BackendState::Starting | BackendState::Stopped
         );
-        let tailnet = s.tailnet.as_ref().map_or("", |t| t.name.as_str());
-        let this = s.this.as_ref().and_then(|p| {
-            let ip = primary_ip(&s.tailscale_ips)?;
-            let is_copied = self.copied.as_deref() == Some(ip.as_str());
-            Some((name(p).to_owned(), ip_button(ip, is_copied)))
-        });
-        let switch = logged_in.then(|| {
-            toggle(prefs.want_running)
-                .on_toggle(Msg::Connect)
-                .enabled(!self.acting)
-                .id("connect")
-                .label("Connected")
-                .into()
-        });
-        let mut parts = vec![header(state_icon, role, state, tailnet, this, switch)];
+
+        let mut elements: Vec<Element<Msg>> = Vec::new();
+
+        elements.push(self.render_header(status, prefs, is_logged_in));
+
         if let Some(failure) = &self.failure {
-            parts.push(failure_banner(failure));
+            elements.push(failure_banner(failure));
         }
 
-        match s.backend_state {
-            BackendState::NeedsLogin if !s.auth_url.is_empty() => {
-                parts.push(
+        match status.backend_state {
+            BackendState::NeedsLogin if !status.auth_url.is_empty() => {
+                elements.push(
                     text("Log in to finish connecting:")
                         .role(Role::Text2)
                         .into(),
                 );
-                parts.push(text(s.auth_url.clone()).mono().selectable().into());
-                parts.push(
+                elements.push(text(status.auth_url.clone()).mono().selectable().into());
+                elements.push(
                     row![
                         button("Open login page")
                             .primary()
-                            .on_press(Msg::OpenUrl(s.auth_url.clone())),
-                        button("Copy link").on_press(Msg::Copy(s.auth_url.clone())),
+                            .on_press(Msg::OpenUrl(status.auth_url.clone())),
+                        button("Copy link").on_press(Msg::Copy(status.auth_url.clone())),
                     ]
                     .spacing(8.0)
                     .into(),
                 );
             }
             BackendState::NeedsLogin => {
-                parts.push(text("Log in to join a tailnet.").role(Role::Text2).into());
-                parts.push(
+                elements.push(text("Log in to join a tailnet.").role(Role::Text2).into());
+                elements.push(
                     button("Log in")
                         .primary()
                         .enabled(!self.acting)
@@ -314,7 +296,7 @@ impl App {
                 );
             }
             BackendState::NeedsMachineAuth => {
-                parts.push(
+                elements.push(
                     text("An admin of the tailnet has to approve this device.")
                         .role(Role::Text2)
                         .wrap()
@@ -322,8 +304,8 @@ impl App {
                 );
             }
             BackendState::Running | BackendState::Starting => {
-                for warning in &s.health {
-                    parts.push(
+                for warning in &status.health {
+                    elements.push(
                         row![
                             icon(Icon::TriangleAlert).role(Role::Warning),
                             text(warning.clone()).wrap()
@@ -337,36 +319,36 @@ impl App {
         }
 
         // Logged out, other accounts are a switch away.
-        if s.backend_state == BackendState::NeedsLogin
+        if status.backend_state == BackendState::NeedsLogin
             && snapshot.profiles.iter().any(|p| p.id != snapshot.current)
         {
-            parts.push(
+            elements.push(
                 row![
                     text("Or switch to").role(Role::Text2),
-                    self.accounts(snapshot)
+                    self.render_accounts_list(snapshot)
                 ]
                 .spacing(8.0)
                 .into(),
             );
         }
 
-        if logged_in {
-            parts.push(
+        if is_logged_in {
+            elements.push(
                 segmented(["Devices", "Settings"], self.tab)
                     .on_select(Msg::Tab)
                     .id("tabs")
                     .into(),
             );
-            parts.push(if self.tab == 0 {
-                self.devices()
+            elements.push(if self.tab == 0 {
+                self.render_devices_tab()
             } else {
-                self.settings(snapshot)
+                self.render_settings_tab(snapshot)
             });
         }
-        layout::column(parts).spacing(12.0).into()
+        layout::column(elements).spacing(12.0).into()
     }
 
-    fn devices(&self) -> Element<Msg> {
+    fn render_devices_tab(&self) -> Element<Msg> {
         let online = self.peers.iter().filter(|p| p.online).count();
         let count = caption(format!("{online} of {} online", self.peers.len()));
         if self.peers.is_empty() {
@@ -389,7 +371,7 @@ impl App {
     }
 
     /// The accounts, the one in use chosen.
-    fn accounts(&self, snapshot: &Snapshot) -> Element<Msg> {
+    fn render_accounts_list(&self, snapshot: &Snapshot) -> Element<Msg> {
         let labels: Vec<String> = snapshot.profiles.iter().map(account).collect();
         let selected = snapshot
             .profiles
@@ -404,7 +386,7 @@ impl App {
             .into()
     }
 
-    fn settings(&self, snapshot: &Snapshot) -> Element<Msg> {
+    fn render_settings_tab(&self, snapshot: &Snapshot) -> Element<Msg> {
         let prefs = &snapshot.prefs;
         // "None", then the devices that may be exit nodes.
         let options: Vec<&Peer> = self.peers.iter().filter(|p| p.exit_node_option).collect();
@@ -450,7 +432,7 @@ impl App {
                 form_section(
                     "Account",
                     vec![
-                        form_row("Account", self.accounts(snapshot))
+                        form_row("Account", self.render_accounts_list(snapshot))
                             .description(
                                 "Switch between the accounts this device has logged in to."
                             )
@@ -507,6 +489,35 @@ impl App {
         .height(Fill)
         .into()
     }
+
+    fn render_header(&self, status: &Status, prefs: &Prefs, is_logged_in: bool) -> Element<Msg> {
+        let (state_icon, role, state) = match status.backend_state {
+            BackendState::Running => (Icon::CircleCheck, Role::Success, "Connected"),
+            BackendState::Starting => (Icon::CircleDot, Role::Warning, "Connecting…"),
+            BackendState::Stopped => (Icon::CircleMinus, Role::Text3, "Disconnected"),
+            BackendState::NeedsLogin => (Icon::CircleMinus, Role::Text3, "Logged out"),
+            BackendState::NeedsMachineAuth => {
+                (Icon::CircleAlert, Role::Warning, "Waiting for approval")
+            }
+            BackendState::NoState => (Icon::CircleDot, Role::Text3, "Starting…"),
+            BackendState::Unknown => (Icon::CircleQuestionMark, Role::Text3, "Unknown state"),
+        };
+        let tailnet = status.tailnet.as_ref().map_or("", |t| t.name.as_str());
+        let this_device = status.this_device.as_ref().and_then(|p| {
+            let ip = primary_ip(&status.tailscale_ips)?;
+            let is_copied = self.copied.as_deref() == Some(ip.as_str());
+            Some((name(p).to_owned(), ip_button(ip, is_copied)))
+        });
+        let switch = is_logged_in.then(|| {
+            toggle(prefs.want_running)
+                .on_toggle(Msg::Connect)
+                .enabled(!self.acting)
+                .id("connect")
+                .label("Connected")
+                .into()
+        });
+        header(state_icon, role, state, tailnet, this_device, switch)
+    }
 }
 
 /// The state, the tailnet, this device's name and address, and the
@@ -516,7 +527,7 @@ fn header(
     role: Role,
     state: &str,
     detail: &str,
-    this: Option<(String, Element<Msg>)>,
+    this_device: Option<(String, Element<Msg>)>,
     switch: Option<Element<Msg>>,
 ) -> Element<Msg> {
     let mut left = vec![text(state.to_owned()).size(18.0).semibold().into()];
@@ -527,7 +538,7 @@ fn header(
         icon(state_icon).size(24.0).role(role).into(),
         layout::column(left).spacing(2.0).width(Fill).into(),
     ];
-    if let Some((name, ip)) = this {
+    if let Some((name, ip)) = this_device {
         parts.push(
             column![text(name).semibold(), ip]
                 .spacing(2.0)
